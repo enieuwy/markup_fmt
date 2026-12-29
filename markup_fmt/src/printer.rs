@@ -840,11 +840,45 @@ impl<'s> DocGen<'s> for Element<'s> {
                         ctx.arena,
                     );
                     let masked = mask_interpolations(&statics);
-                    let formatted = ctx.format_style(&masked, lang, text_node.start, &state);
-                    let doc = Doc::hard_line().concat(reflow_with_indent(
-                        restore_interpolations(&formatted, &dynamics, false, ctx, &state).trim(),
-                        lang != "sass",
-                    ));
+                    // Sass uses indentation for nesting. Its formatter needs the
+                    // original columns, including those of any ignored rules.
+                    let sass = lang.eq_ignore_ascii_case("sass");
+                    let nested = ctx.style_indent() || state.indent_level > 0;
+                    let code = if nested && !sass {
+                        dedent_style(&masked)
+                    } else {
+                        Cow::Borrowed(masked.as_ref())
+                    };
+                    let formatted = ctx.format_style(&code, lang, text_node.start, &state, &masked);
+                    let doc = if !nested {
+                        let restored =
+                            restore_interpolations(&formatted, &dynamics, false, ctx, &state);
+                        Doc::hard_line().concat(reflow_with_indent(restored.trim(), !sass))
+                    } else {
+                        let style = formatted.trim();
+                        let indent = if !sass {
+                            style_indent(style)
+                        } else if matches!(formatted, Cow::Borrowed(_)) {
+                            helpers::detect_indent(formatted.lines())
+                        } else {
+                            0
+                        };
+                        // Reflow before restoring expressions: their internal whitespace
+                        // is not part of the enclosing stylesheet's indentation.
+                        let lines = reflow_lines(style, indent, !sass, |line| {
+                            if !line.contains(INTERPOLATION_PLACEHOLDER) {
+                                return Doc::text(line.to_owned());
+                            }
+                            let restored =
+                                restore_interpolations(line, &dynamics, false, ctx, &state);
+                            if restored.contains('\n') {
+                                Doc::nil().concat(reflow_owned(&restored))
+                            } else {
+                                Doc::text(restored)
+                            }
+                        });
+                        Doc::hard_line().concat(lines)
+                    };
                     docs.push(
                         if ctx.style_indent() {
                             doc.nest(ctx.indent_width)
@@ -2207,21 +2241,39 @@ fn reflow_with_indent<'i, 'o: 'i>(
     detect_indent: bool,
 ) -> impl Iterator<Item = Doc<'o>> + 'i {
     let indent = if detect_indent {
-        helpers::detect_indent(s)
+        helpers::detect_indent(s.lines().skip(usize::from(!s.starts_with([' ', '\t']))))
     } else {
         0
     };
-    let mut pair_stack = vec![];
-    s.split('\n').enumerate().flat_map(move |(i, s)| {
-        let s = s.strip_suffix('\r').unwrap_or(s);
-        let trimmed = if s.starts_with([' ', '\t']) {
-            s.get(indent..).unwrap_or(s)
-        } else {
-            s
-        };
-        let should_keep_raw = matches!(pair_stack.last(), Some('`'));
+    reflow_lines(s, indent, false, |line| Doc::text(line.to_owned()))
+}
 
-        let mut chars = s.chars().peekable();
+// CSS consumes a newline after a backslash or as the optional whitespace
+// terminating a hexadecimal escape. Spaces on the next line can be part
+// of a string or the only separator between two selectors.
+fn escaped_newline(line: &str) -> bool {
+    let mut tail = line.bytes().rev().peekable();
+    for _ in 0..6 {
+        if tail.next_if(u8::is_ascii_hexdigit).is_none() {
+            break;
+        }
+    }
+    tail.take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+// A line inside a literal carries its own whitespace, not markup indentation.
+fn code_lines(s: &str, css: bool) -> impl Iterator<Item = (&str, bool)> {
+    let mut pair_stack = vec![];
+    let mut continuation = false;
+    let track_quotes = s.contains('`');
+    s.split('\n').map(move |s| {
+        let raw = continuation || matches!(pair_stack.last(), Some('`'));
+        let line = s.strip_suffix('\r').unwrap_or(s);
+        continuation = css && escaped_newline(line);
+        if !track_quotes {
+            return (s, raw);
+        }
+        let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '`' | '\'' | '"' => {
@@ -2259,23 +2311,37 @@ fn reflow_with_indent<'i, 'o: 'i>(
                 _ => {}
             }
         }
-
-        [
-            if i == 0 {
-                Doc::nil()
-            } else if trimmed.trim().is_empty() || should_keep_raw {
-                Doc::empty_line()
-            } else {
-                Doc::hard_line()
-            },
-            if should_keep_raw {
-                Doc::text(s.to_owned())
-            } else {
-                Doc::text(trimmed.to_owned())
-            },
-        ]
-        .into_iter()
+        (s, raw)
     })
+}
+
+fn reflow_lines<'i, 'o: 'i>(
+    s: &'i str,
+    indent: usize,
+    css: bool,
+    mut text: impl FnMut(&str) -> Doc<'o> + 'i,
+) -> impl Iterator<Item = Doc<'o>> + 'i {
+    code_lines(s, css)
+        .enumerate()
+        .flat_map(move |(i, (s, raw))| {
+            let s = s.strip_suffix('\r').unwrap_or(s);
+            let trimmed = if !raw && s.starts_with([' ', '\t']) {
+                s.get(indent..).unwrap_or(s)
+            } else {
+                s
+            };
+            [
+                if i == 0 {
+                    Doc::nil()
+                } else if trimmed.trim().is_empty() || raw {
+                    Doc::empty_line()
+                } else {
+                    Doc::hard_line()
+                },
+                text(trimmed),
+            ]
+            .into_iter()
+        })
 }
 
 fn is_empty_element(children: &[Node], is_whitespace_sensitive: bool) -> bool {
@@ -2760,17 +2826,55 @@ where
         ))
 }
 
-/// Joins `statics` with numbered [`INTERPOLATION_PLACEHOLDER`] markers.
-fn mask_interpolations(statics: &[&str]) -> String {
-    let Some((first, rest)) = statics.split_first() else {
-        return String::new();
+fn style_indent(code: &str) -> usize {
+    helpers::detect_indent(
+        code_lines(code, true)
+            .skip(1)
+            .filter_map(|(s, raw)| (!raw).then_some(s)),
+    )
+}
+
+// An external formatter can leave some lines verbatim. Remove the enclosing
+// indentation before formatting so nesting the result doesn't add it twice.
+fn dedent_style(code: &str) -> Cow<'_, str> {
+    let Some((first, _)) = code.split_once('\n') else {
+        return Cow::Borrowed(code);
     };
+    if !first.trim_ascii().is_empty() {
+        return Cow::Borrowed(code);
+    }
+    let indent = style_indent(code);
+    if indent == 0 {
+        return Cow::Borrowed(code);
+    }
+    let mut result = String::with_capacity(code.len());
+    for (i, (line, raw)) in code_lines(code, true).enumerate() {
+        if i > 0 {
+            result.push('\n');
+        }
+        if raw || line.trim().is_empty() {
+            result.push_str(line);
+        } else {
+            result.push_str(&line[indent..]);
+        }
+    }
+    Cow::Owned(result)
+}
+
+/// Joins `statics` with numbered [`INTERPOLATION_PLACEHOLDER`] markers.
+fn mask_interpolations<'s>(statics: &[&'s str]) -> Cow<'s, str> {
+    let Some((first, rest)) = statics.split_first() else {
+        return Cow::Borrowed("");
+    };
+    if rest.is_empty() {
+        return Cow::Borrowed(first);
+    }
     let mut masked = String::from(*first);
     for (slot, text) in rest.iter().enumerate() {
         let _ = write!(masked, "{INTERPOLATION_PLACEHOLDER}{slot}");
         masked.push_str(text);
     }
-    masked
+    Cow::Owned(masked)
 }
 
 /// Puts back the interpolations [`mask_interpolations`] replaced, formatting each expression for

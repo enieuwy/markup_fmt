@@ -64,6 +64,32 @@ fn run_format_test(
     output
 }
 
+#[test]
+fn preserve_multiline_style_expressions_without_external_formatter() {
+    let mut options = FormatOptions::default();
+    options.language.style_indent = true;
+    let less = "<style lang=\"less\">
+  .a { width: `1 +
+    2`; }
+  .b {}
+</style>
+";
+    let vento = "<style>
+  p {
+    color: var(--color, /* ` */ {{ `a
+  b` }});
+  }
+</style>
+";
+    for (lang, input) in [(Language::Svelte, less), (Language::Vento, vento)] {
+        let output = format_text(input, lang, &options, &Arena::default(), |code, _| {
+            Ok(code.into())
+        })
+        .unwrap();
+        similar_asserts::assert_eq!(output, input);
+    }
+}
+
 fn build_settings(path: &Path) -> Settings {
     let mut settings = Settings::clone_current();
     settings.set_snapshot_path(path.parent().unwrap());
