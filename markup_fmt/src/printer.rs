@@ -840,11 +840,52 @@ impl<'s> DocGen<'s> for Element<'s> {
                         ctx.arena,
                     );
                     let masked = mask_interpolations(&statics);
-                    let formatted = ctx.format_style(&masked, lang, text_node.start, &state);
-                    let doc = Doc::hard_line().concat(reflow_with_indent(
-                        restore_interpolations(&formatted, &dynamics, false, ctx, &state).trim(),
-                        lang != "sass",
-                    ));
+                    let sass = lang.eq_ignore_ascii_case("sass");
+                    let nested = (ctx.style_indent() || state.indent_level > 0)
+                        && (sass
+                            || ["css", "postcss", "scss", "less"]
+                                .iter()
+                                .any(|ext| lang.eq_ignore_ascii_case(ext)));
+                    // Ignored rules retain their input indentation. Strip the host
+                    // margin before formatting, except in indentation-sensitive Sass.
+                    let code = if nested && !sass {
+                        dedent_style(&masked, lang)
+                    } else {
+                        Cow::Borrowed(masked.as_str())
+                    };
+                    let formatted = ctx.format_style(&code, lang, text_node.start, &state, &masked);
+                    let doc = if nested {
+                        let style = formatted.trim();
+                        let indent = if sass {
+                            helpers::detect_indent(formatted.lines())
+                        } else {
+                            helpers::detect_indent(style_lines(style, lang).skip(1))
+                        };
+                        // Restore expressions after splitting so their contents stay raw.
+                        let lines = style_lines(style, lang).map(|line| {
+                            let line = line.strip_suffix('\r').unwrap_or(line);
+                            if line.trim().is_empty() {
+                                return Doc::empty_line().append(Doc::text(line.to_owned()));
+                            }
+                            let line = if indent > 0 && line.starts_with([' ', '\t']) {
+                                &line[indent..]
+                            } else {
+                                line
+                            };
+                            let br = Doc::hard_line();
+                            let text = restore_interpolations(line, &dynamics, false, ctx, &state);
+                            if text.contains('\n') {
+                                br.concat(reflow_owned(&text))
+                            } else {
+                                br.append(Doc::text(text))
+                            }
+                        });
+                        Doc::nil().concat(lines)
+                    } else {
+                        let restored =
+                            restore_interpolations(&formatted, &dynamics, false, ctx, &state);
+                        Doc::hard_line().concat(reflow_with_indent(restored.trim(), !sass))
+                    };
                     docs.push(
                         if ctx.style_indent() {
                             doc.nest(ctx.indent_width)
@@ -2202,12 +2243,106 @@ fn reflow_owned<'i, 'o: 'i>(s: &'i str) -> impl Iterator<Item = Doc<'o>> + 'i {
     )
 }
 
+// A CSS escape can consume a newline. The following whitespace may be
+// part of a string, URL or selector rather than the stylesheet's margin.
+fn style_lines<'s>(code: &'s str, lang: &str) -> impl Iterator<Item = &'s str> + use<'s> {
+    use std::sync::LazyLock;
+
+    // Only comment boundaries and Less backticks affect the rule. Skip over
+    // strings and unquoted url(...) data, which may contain comment markers.
+    // Match entire names so e.g. -url( and @url( are not URL tokens.
+    static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?xsi)
+                (?: \\?u | \\0{0,4}[57]5 (?:\r\n|[\t\n\f\r\x20])? )
+                (?: \\?r | \\0{0,4}[57]2 (?:\r\n|[\t\n\f\r\x20])? )
+                (?: \\?l | \\0{0,4}[46]c (?:\r\n|[\t\n\f\r\x20])? ) \(
+              | [\#@]? (?: [a-z0-9_\x80-\u{10ffff}-] | \\ [[:xdigit:]]{1,6} (?:\r\n|[\t\n\f\r\x20])? | \\[^\r\n] )+
+              | /\* | / | [\#@]\{ | ["'`})]
+            "#,
+        )
+        .unwrap()
+    });
+    let less = lang.eq_ignore_ascii_case("less");
+    let scss = lang.eq_ignore_ascii_case("scss");
+    let escapes = !lang.eq_ignore_ascii_case("sass") && code.contains('\\');
+    let scan = less && code.contains('`')
+        || escapes && (code.contains("/*") || (scss || less) && code.contains("//"));
+    let mut next = if scan { TOKEN.find(code) } else { None };
+    let mut delimiters = vec![];
+    let mut comment_end = 0;
+    let mut start = 0;
+    code.match_indices('\n')
+        .chain(std::iter::once((code.len(), "")))
+        .filter_map(move |(end, sep)| {
+            while let Some(m) = next.filter(|m| m.start() < end) {
+                let rest = &code[m.end()..];
+                let s = m.as_str();
+                match s {
+                    _ if delimiters.last() == Some(&s) => {
+                        delimiters.pop();
+                    }
+                    _ if delimiters.last() == Some(&"`") => {}
+                    "#{" if scss => delimiters.push("}"),
+                    "@{" if less => delimiters.push("}"),
+                    _ if !matches!(delimiters.last(), None | Some(&"}")) => {}
+                    "/*" => {
+                        comment_end = rest.find("*/").map_or(code.len(), |i| m.end() + i + 2);
+                    }
+                    "/" if (scss || less) && rest.starts_with('/') => comment_end = end + sep.len(),
+                    "'" | "\"" => delimiters.push(s),
+                    "`" if less => delimiters.push(s),
+                    _ if s.ends_with('(')
+                        && !s.ends_with("\\(")
+                        && !rest.trim_ascii_start().starts_with(['\'', '"']) =>
+                    {
+                        delimiters.push(")");
+                    }
+                    _ => {}
+                }
+                next = TOKEN.find_at(code, m.end().max(comment_end));
+            }
+            let line = &code[start..end];
+            if !sep.is_empty()
+                && (delimiters.last() == Some(&"`")
+                    || escapes && end >= comment_end && escaped_newline(line))
+            {
+                return None;
+            }
+            start = end + 1;
+            Some(line)
+        })
+}
+
+fn escaped_newline(line: &str) -> bool {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let prefix = line.trim_end_matches(|c: char| c.is_ascii_hexdigit());
+    line.len() - prefix.len() <= 6
+        && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn dedent_style<'s>(code: &'s str, lang: &str) -> Cow<'s, str> {
+    // When CSS starts beside the opening tag, it has no host margin yet.
+    if !code.split('\n').next().unwrap().trim_ascii().is_empty() {
+        return Cow::Borrowed(code);
+    }
+    let indent = helpers::detect_indent(style_lines(code, lang));
+    if indent == 0 {
+        return Cow::Borrowed(code);
+    }
+    Cow::Owned(
+        style_lines(code, lang)
+            .map(|s| if s.trim().is_empty() { s } else { &s[indent..] })
+            .join("\n"),
+    )
+}
+
 fn reflow_with_indent<'i, 'o: 'i>(
     s: &'i str,
     detect_indent: bool,
 ) -> impl Iterator<Item = Doc<'o>> + 'i {
     let indent = if detect_indent {
-        helpers::detect_indent(s)
+        helpers::detect_indent(s.lines().skip(usize::from(!s.starts_with([' ', '\t']))))
     } else {
         0
     };

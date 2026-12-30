@@ -166,6 +166,7 @@ where
                     ext: "tsx",
                 },
                 start,
+                None,
             )?;
             let mut formatted =
                 formatted.trim_matches(|c: char| c.is_ascii_whitespace() || c == ';');
@@ -301,6 +302,7 @@ where
                 ext: lang,
             },
             start,
+            None,
         )
     }
 
@@ -310,8 +312,9 @@ where
         lang: &'b str,
         start: usize,
         state: &State,
+        original: &str,
     ) -> Cow<'a, str> {
-        self.format_with_external_formatter(
+        self.try_format_with_external_formatter(
             code,
             Hints {
                 print_width: self
@@ -327,7 +330,12 @@ where
                 ext: if lang == "postcss" { "css" } else { lang },
             },
             start,
+            Some(original),
         )
+        .unwrap_or_else(|e| {
+            self.external_formatter_errors.push(e);
+            Cow::Borrowed(code)
+        })
     }
 
     pub(crate) fn format_style_attr(&mut self, code: &str, start: usize, state: &State) -> String {
@@ -403,7 +411,7 @@ where
         hints: Hints<'b>,
         start: usize,
     ) -> Cow<'a, str> {
-        match self.try_format_with_external_formatter(code, hints, start) {
+        match self.try_format_with_external_formatter(code, hints, start, None) {
             Ok(formatted) => formatted,
             Err(e) => {
                 self.external_formatter_errors.push(e);
@@ -417,6 +425,7 @@ where
         code: &'a str,
         hints: Hints<'b>,
         start: usize,
+        style_source: Option<&str>,
     ) -> Result<Cow<'a, str>, Error> {
         match (self.external_formatter)(code, hints) {
             Ok(Cow::Owned(formatted)) => Ok(Cow::from(formatted)),
@@ -442,10 +451,19 @@ where
                                 ))
                             })
                             .map(|(prefix, line, mid, col, suffix)| {
+                                let offset = match style_source {
+                                    Some(source) if line > 1 => {
+                                        let len = |s: &str| {
+                                            s.split('\n').nth(line - 1).map_or(0, str::len)
+                                        };
+                                        len(source) - len(code)
+                                    }
+                                    _ => start_col,
+                                };
                                 format!(
                                     "{prefix}{}{mid}{}{suffix}",
                                     (start_line + line).saturating_sub(1),
-                                    start_col + col
+                                    offset + col
                                 )
                             })
                             .unwrap_or_else(|| msg.clone())

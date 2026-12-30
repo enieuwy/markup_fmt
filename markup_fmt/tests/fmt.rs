@@ -64,6 +64,41 @@ fn run_format_test(
     output
 }
 
+#[test]
+fn keep_expression_whitespace_in_indented_styles() {
+    let mut options = FormatOptions::default();
+    options.language.style_indent = true;
+    let arena = Arena::default();
+    for (lang, input) in [
+        (
+            Language::Svelte,
+            "<style lang=\"less\">\n  .a { width: `1 +\n2`; }\n  .b {}\n</style>\n",
+        ),
+        (
+            Language::Vento,
+            "<style>\n  p {\n    color: var(--color, /* ` */ {{ `a\nb` }});\n  }\n</style>\n",
+        ),
+    ] {
+        let output = format_text(input, lang, &options, &arena, |code, _| Ok(code.into())).unwrap();
+        similar_asserts::assert_eq!(output, input);
+    }
+}
+
+#[test]
+fn replace_external_style_indent() {
+    let mut options = FormatOptions::default();
+    options.language.style_indent = true;
+    let input = "<style>\n.a {}\n  .b {}\n</style>\n";
+    let arena = Arena::default();
+    for external in [None, Some("\n.a {}\n  .b {}\n"), Some("  .a {}\n  .b {}\n")] {
+        let output = format_text(input, Language::Svelte, &options, &arena, |s, _| {
+            Ok(external.map_or_else(|| s.into(), |css| css.to_owned().into()))
+        })
+        .unwrap();
+        similar_asserts::assert_eq!(output, "<style>\n  .a {}\n  .b {}\n</style>\n");
+    }
+}
+
 fn build_settings(path: &Path) -> Settings {
     let mut settings = Settings::clone_current();
     settings.set_snapshot_path(path.parent().unwrap());
